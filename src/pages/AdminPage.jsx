@@ -294,7 +294,12 @@ function AdminDashboard({ session }) {
         {complaints.map((item) => (
           <li key={item.tracking_id}>
             <button type="button" className="complaint-row" onClick={() => setSelected(item)}>
-              <img className="thumb" src={publicPhotoUrl(item.photo_path)} alt="" loading="lazy" />
+              <img
+                className="thumb"
+                src={publicPhotoUrl(item.photo_path, item.photo_bucket)}
+                alt=""
+                loading="lazy"
+              />
               <span className="complaint-main">
                 <span className="complaint-top">
                   <span className="mono small">{item.tracking_id}</span>
@@ -335,7 +340,7 @@ function AdminDetail({ complaint, onBack, onUpdated }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
-  const photoUrl = publicPhotoUrl(complaint.photo_path)
+  const photoUrl = publicPhotoUrl(complaint.photo_path, complaint.photo_bucket)
 
   // Other unresolved complaints within the same radius the citizen was warned about.
   useEffect(() => {
@@ -431,6 +436,21 @@ function AdminDetail({ complaint, onBack, onUpdated }) {
           <div>
             <dt>Last update</dt>
             <dd>{formatDateTime(complaint.updated_at)}</dd>
+          </div>
+          <div>
+            <dt>Photo check</dt>
+            <dd>
+              {complaint.ai_category
+                ? `${String(complaint.ai_category).replace(/_/g, ' ')} · ${Math.round(
+                    Number(complaint.ai_confidence || 0) * 100,
+                  )}% confidence`
+                : 'Not recorded for this report'}
+              <br />
+              <span className="hint">
+                AI screening only. It confirms the photo shows a streetlight, not that the lamp is
+                faulty — your check remains the decision.
+              </span>
+            </dd>
           </div>
           <div>
             <dt>Duplicate check</dt>

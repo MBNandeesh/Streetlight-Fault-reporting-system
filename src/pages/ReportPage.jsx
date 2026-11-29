@@ -7,10 +7,11 @@ const MIN_DESCRIPTION = 5
 const MAX_DESCRIPTION = 500
 
 const STAGE_LABELS = {
-  checking: 'Checking nearby reports…',
+  nearby: 'Checking nearby reports…',
   preparing: 'Preparing photo…',
-  uploading: 'Uploading photo…',
-  saving: 'Saving report…',
+  verifying: 'Checking photo with AI…',
+  uploading: 'Uploading verified photo…',
+  saving: 'Saving complaint…',
 }
 
 export default function ReportPage() {
@@ -25,6 +26,8 @@ export default function ReportPage() {
   const [locationError, setLocationError] = useState('')
   const [stage, setStage] = useState('')
   const [error, setError] = useState('')
+  // Set when the AI photo check refuses the image. Nothing is saved in that case.
+  const [rejection, setRejection] = useState(null)
   const [nearby, setNearby] = useState(null) // possible duplicate awaiting a decision
   const [checkFailure, setCheckFailure] = useState(null) // duplicate check failed; offer to submit anyway
   const [warned, setWarned] = useState(false) // citizen chose to continue
@@ -50,6 +53,7 @@ export default function ReportPage() {
   function handlePhotoChange(event) {
     const file = event.target.files && event.target.files[0]
     setError('')
+    setRejection(null)
     if (file) setPhoto(file)
   }
 
@@ -134,7 +138,13 @@ export default function ReportPage() {
       })
       setTrackingId(id)
     } catch (submitError) {
-      setError(submitError.message)
+      if (submitError.code === 'photo_rejected' || submitError.code === 'photo_unclear') {
+        setRejection({ code: submitError.code, message: submitError.message })
+        setError('')
+      } else {
+        setRejection(null)
+        setError(submitError.message)
+      }
     } finally {
       setStage('')
       setNearby(null)
@@ -157,7 +167,7 @@ export default function ReportPage() {
     // Only a count and distance come back, never another report's details.
     // The check is advisory: if it fails, the citizen may still submit.
     if (!warned) {
-      setStage('checking')
+      setStage('nearby')
       setCheckFailure(null)
       try {
         const result = await findNearbyOpenReports(location.latitude, location.longitude)
@@ -205,6 +215,7 @@ export default function ReportPage() {
     setCheckFailure(null)
     setWarned(false)
     setError('')
+    setRejection(null)
   }
 
   async function copyTrackingId() {
@@ -463,6 +474,32 @@ export default function ReportPage() {
           </div>
         )}
 
+        {rejection && (
+          <div className="rejection-box" role="alert">
+            <p className="rejection-label">
+              {rejection.code === 'photo_unclear' ? 'Photo not clear enough' : 'Photo not accepted'}
+            </p>
+            <p>{rejection.message}</p>
+            <p className="hint">
+              Only photos of outdoor streetlights along public roads can be accepted. Nothing was
+              uploaded and no tracking ID was created.
+            </p>
+            <div className="button-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setRejection(null)
+                  setPhoto(null)
+                  if (fileInputRef.current) fileInputRef.current.click()
+                }}
+              >
+                Take another photo
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <p className="alert" role="alert">
             {error}
@@ -472,6 +509,12 @@ export default function ReportPage() {
         <button type="submit" className="btn btn-primary btn-block btn-lg" disabled={submitting}>
           {submitting ? STAGE_LABELS[stage] || 'Submitting report…' : 'Submit complaint'}
         </button>
+
+        {submitting && stage && (
+          <p className="hint center" role="status" aria-live="polite">
+            {STAGE_LABELS[stage] || 'Submitting report…'}
+          </p>
+        )}
       </form>
     </div>
   )

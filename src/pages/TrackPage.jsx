@@ -154,7 +154,7 @@ export default function TrackPage({ initialId = '' }) {
           {report.photo_path && (
             <figure className="report-photo">
               <img
-                src={publicPhotoUrl(report.photo_path)}
+                src={publicPhotoUrl(report.photo_path, report.photo_bucket)}
                 alt={`Streetlight reported under ${report.tracking_id}`}
               />
               <figcaption className="hint">Photo you submitted with this report</figcaption>

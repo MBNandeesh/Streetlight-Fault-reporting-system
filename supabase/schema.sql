@@ -2,6 +2,12 @@
 -- Streetlight Fault Reporting System - Supabase setup
 -- Run this whole file once in: Supabase Dashboard -> SQL Editor
 -- It is safe to re-run.
+--
+-- Citizens never write to this database directly. The verify-and-submit
+-- Edge Function (supabase/functions/verify-and-submit) screens the photo with
+-- Gemini and only then stores the file and inserts the row using the
+-- service-role key. This file therefore grants no INSERT to anon and no
+-- storage upload policy, which is the secure configuration.
 -- ============================================================
 
 -- ------------------------------------------------------------
@@ -33,6 +39,31 @@ alter table public.complaints
 alter table public.complaints
   add column if not exists duplicate_decision text
   check (duplicate_decision in ('separate', 'duplicate', 'grouped'));
+
+-- What the AI photo screening saw when the report was submitted. This is
+-- recorded for the admin to read; it is never proof that the lamp is faulty.
+alter table public.complaints add column if not exists ai_category text;
+alter table public.complaints add column if not exists ai_confidence numeric(4, 3);
+alter table public.complaints add column if not exists ai_reason text;
+
+-- Photos are split across two buckets: legacy rows keep the default, rows
+-- created by the Edge Function point at the verified bucket, which has no
+-- anonymous upload policy.
+alter table public.complaints
+  add column if not exists photo_bucket text not null default 'streetlight-photos';
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'complaints_photo_bucket_allowed'
+      and conrelid = 'public.complaints'::regclass
+  ) then
+    alter table public.complaints
+      add constraint complaints_photo_bucket_allowed
+      check (photo_bucket in ('streetlight-photos', 'streetlight-photos-verified'));
+  end if;
+end $$;
 
 -- A table created by an older version of this file still has photo_url and no
 -- photo_path. Add and backfill the new column; existing data is kept, only the
@@ -134,27 +165,211 @@ $$;
 grant execute on function public.is_admin() to authenticated;
 
 -- ------------------------------------------------------------
+-- 2b. Server-side submission state
+--     Both tables have RLS enabled and NO policies, so only the
+--     service role inside the Edge Function can read or write them.
+-- ------------------------------------------------------------
+
+-- A photo that Gemini accepted, bound to the exact bytes it saw. The upload
+-- and create steps refuse to run without a live row here, so a caller cannot
+-- store a photo or create a complaint that was never screened.
+create table if not exists public.photo_approvals (
+  tracking_id  text primary key
+               check (tracking_id ~ '^SL-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$'),
+  photo_sha256 text not null,
+  category     text not null
+               check (category in ('outdoor_streetlight', 'indoor_light', 'unrelated', 'unclear')),
+  confidence   numeric(4, 3) not null check (confidence >= 0 and confidence <= 1),
+  reason       text not null,
+  uploaded     boolean not null default false,
+  expires_at   timestamptz not null default (now() + interval '15 minutes'),
+  created_at   timestamptz not null default now()
+);
+
+alter table public.photo_approvals enable row level security;
+revoke all on table public.photo_approvals from anon, authenticated;
+grant all on table public.photo_approvals to service_role;
+
+create index if not exists photo_approvals_created_at_idx
+  on public.photo_approvals (created_at desc);
+create index if not exists photo_approvals_expires_at_idx
+  on public.photo_approvals (expires_at);
+
+-- Counts photo checks per hashed caller IP. The address itself is never stored.
+create table if not exists public.submission_throttle (
+  id         bigserial primary key,
+  ip_hash    text not null,
+  action     text not null default 'verify',
+  created_at timestamptz not null default now()
+);
+
+alter table public.submission_throttle enable row level security;
+revoke all on table public.submission_throttle from anon, authenticated;
+grant all on table public.submission_throttle to service_role;
+grant usage, select on sequence public.submission_throttle_id_seq to service_role;
+
+create index if not exists submission_throttle_lookup_idx
+  on public.submission_throttle (ip_hash, action, created_at desc);
+create index if not exists submission_throttle_created_at_idx
+  on public.submission_throttle (created_at);
+
+-- Atomic rate-limit claim: count + global cap + bounded retention delete +
+-- insert in one transaction under an advisory lock, so concurrent requests
+-- cannot both pass the limit check.
+create or replace function public.claim_verify_slot(
+  p_ip_hash               text,
+  p_limit                 integer default 8,
+  p_window_seconds        integer default 600,
+  p_global_limit          integer default 120,
+  p_global_window_seconds integer default 3600,
+  p_retention_hours       integer default 24,
+  p_cleanup_batch         integer default 500
+)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_ip_count     integer;
+  v_global_count integer;
+begin
+  if p_ip_hash is null or length(p_ip_hash) < 32 then
+    return false;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('streetlight:verify_slot'));
+
+  with expired as (
+    select t.id
+      from public.submission_throttle t
+     where t.created_at < now() - make_interval(hours => greatest(p_retention_hours, 1))
+     order by t.created_at
+     limit greatest(p_cleanup_batch, 0)
+  )
+  delete from public.submission_throttle t
+   using expired e
+   where t.id = e.id;
+
+  select count(*) into v_ip_count
+    from public.submission_throttle
+   where ip_hash = p_ip_hash
+     and action = 'verify'
+     and created_at >= now() - make_interval(secs => greatest(p_window_seconds, 1));
+
+  if v_ip_count >= greatest(p_limit, 1) then
+    return false;
+  end if;
+
+  select count(*) into v_global_count
+    from public.submission_throttle
+   where action = 'verify'
+     and created_at >= now() - make_interval(secs => greatest(p_global_window_seconds, 1));
+
+  if v_global_count >= greatest(p_global_limit, 1) then
+    return false;
+  end if;
+
+  insert into public.submission_throttle (ip_hash, action)
+  values (p_ip_hash, 'verify');
+
+  return true;
+end;
+$$;
+
+revoke all on function public.claim_verify_slot(
+  text, integer, integer, integer, integer, integer, integer
+) from public, anon, authenticated;
+grant execute on function public.claim_verify_slot(
+  text, integer, integer, integer, integer, integer, integer
+) to service_role;
+
+-- Bounded cleanup of expired approvals, safe to call on a schedule.
+create or replace function public.purge_photo_approvals(
+  p_batch integer default 500,
+  p_grace_hours integer default 1
+)
+returns integer
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_deleted integer;
+begin
+  with expired as (
+    select a.tracking_id
+      from public.photo_approvals a
+     where a.expires_at < now() - make_interval(hours => greatest(p_grace_hours, 0))
+     order by a.expires_at
+     limit greatest(p_batch, 0)
+  )
+  delete from public.photo_approvals a
+   using expired e
+   where a.tracking_id = e.tracking_id;
+
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_photo_approvals(integer, integer)
+  from public, anon, authenticated;
+grant execute on function public.purge_photo_approvals(integer, integer) to service_role;
+
+-- Bounded cleanup of the rate-limit log, for a scheduler.
+create or replace function public.purge_submission_throttle(
+  p_batch integer default 1000,
+  p_retention_hours integer default 24
+)
+returns integer
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_deleted integer;
+begin
+  with expired as (
+    select t.id
+      from public.submission_throttle t
+     where t.created_at < now() - make_interval(hours => greatest(p_retention_hours, 1))
+     order by t.created_at
+     limit greatest(p_batch, 0)
+  )
+  delete from public.submission_throttle t
+   using expired e
+   where t.id = e.id;
+
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_submission_throttle(integer, integer)
+  from public, anon, authenticated;
+grant execute on function public.purge_submission_throttle(integer, integer) to service_role;
+
+-- ------------------------------------------------------------
 -- 3. Row level security policies on complaints
 -- ------------------------------------------------------------
 
--- Citizens (anonymous) may only insert fresh complaints, always
--- starting in the "submitted" state with no admin note.
--- Timestamps must come from the database clock, so a crafted request cannot
--- backdate a report (hiding it) or future-date it (pinning it to the top of
--- the admin list). The upload path is already pinned to the row's own
--- tracking id by the table constraint.
+-- There is deliberately NO insert policy for citizens. Complaints are
+-- created only by the verify-and-submit Edge Function, which runs with the
+-- service-role key after the photo has been screened. A direct POST to the
+-- REST API with the anon/publishable key is refused by RLS, and the INSERT
+-- grant is revoked as well, so "accepted: true" cannot be forced from the
+-- browser.
 drop policy if exists "citizens can submit complaints" on public.complaints;
-create policy "citizens can submit complaints"
-  on public.complaints for insert
-  to anon, authenticated
-  with check (
-    status = 'submitted'
-    and admin_note is null
-    -- only an admin may record a duplicate verdict
-    and duplicate_decision is null
-    and created_at between now() - interval '5 seconds' and now()
-    and updated_at between now() - interval '5 seconds' and now()
-  );
+revoke insert on table public.complaints from anon, authenticated;
+
+-- The Edge Function writes with the service-role key. Grant exactly what it
+-- uses rather than depending on platform default privileges.
+grant usage on schema public to service_role;
+grant select, insert on table public.complaints to service_role;
 
 -- Only admins can read the full list.
 drop policy if exists "admins can read complaints" on public.complaints;
@@ -196,7 +411,7 @@ create trigger complaints_touch_updated_at
 --    only look up a single complaint if they know its tracking
 --    id, which is unguessable (SL-XXXXXX).
 -- ------------------------------------------------------------
--- The return columns changed (photo_url -> photo_path), so the function is
+-- The return columns changed again (photo_bucket added), so the function is
 -- replaced rather than altered. No table data is involved.
 drop function if exists public.track_complaint(text);
 
@@ -205,6 +420,7 @@ returns table (
   tracking_id text,
   description text,
   photo_path  text,
+  photo_bucket text,
   latitude    double precision,
   longitude   double precision,
   status      text,
@@ -217,8 +433,8 @@ stable
 security definer
 set search_path = ''
 as $$
-  select c.tracking_id, c.description, c.photo_path, c.latitude, c.longitude,
-         c.status, c.admin_note, c.created_at, c.updated_at
+  select c.tracking_id, c.description, c.photo_path, c.photo_bucket,
+         c.latitude, c.longitude, c.status, c.admin_note, c.created_at, c.updated_at
   from public.complaints c
   where c.tracking_id = upper(trim(p_tracking_id))
   limit 1;
@@ -299,16 +515,25 @@ values (
 )
 on conflict (id) do update set public = true;
 
--- Uploads are limited to the exact object name the app creates:
--- reports/SL-XXXXXX.jpg, using the same alphabet as the tracking id.
+-- The bucket written by the Edge Function. Public READ so the UI renders
+-- photos without signed URLs; NO insert policy for anon or authenticated, so
+-- the only writer is the service role inside the function. A photo planted in
+-- the legacy bucket therefore cannot become a complaint's evidence.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'streetlight-photos-verified',
+  'streetlight-photos-verified',
+  true,
+  10485760,
+  array['image/jpeg', 'image/png', 'image/webp']
+)
+on conflict (id) do update set public = true;
+
+-- No upload policy on either bucket: citizens upload nothing. Only the Edge
+-- Function stores photos, with the service-role key, and only at
+-- reports/SL-XXXXXX.jpg for a photo it has already accepted. Public READ stays
+-- on so the app can render them without signed URLs.
 drop policy if exists "anyone can upload a report photo" on storage.objects;
-create policy "anyone can upload a report photo"
-  on storage.objects for insert
-  to anon, authenticated
-  with check (
-    bucket_id = 'streetlight-photos'
-    and name ~ '^reports/SL-[2-9A-HJ-NP-Z]{6}\.jpg$'
-  );
 
 -- ------------------------------------------------------------
 -- 7. Create the first admin

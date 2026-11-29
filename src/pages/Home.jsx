@@ -10,6 +10,11 @@ export default function Home() {
           Take a photo, add your location and send the complaint to the municipal team. You get a
           tracking ID so you can follow what happens next.
         </p>
+        <div className="hero-chips" aria-hidden="true">
+          <span>Photo verified</span>
+          <span>GPS location</span>
+          <span>Live status</span>
+        </div>
       </section>
 
       <section className="actions" aria-label="What would you like to do">

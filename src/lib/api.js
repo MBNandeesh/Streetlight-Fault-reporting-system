@@ -1,17 +1,19 @@
-import { supabase, PHOTO_BUCKET } from './supabase'
-import { createTrackingId, isValidTrackingId, normalizeTrackingId } from './tracking'
+import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY, photoBucketName } from './supabase'
+import { isValidTrackingId, normalizeTrackingId } from './tracking'
 import { DUPLICATE_RADIUS_M, distanceMetres } from './geo'
 
 export { createTrackingId } from './tracking'
 
 /**
- * Complaints store the storage object path (reports/SL-XXXXXX.jpg), never a
- * URL, so the database can pin it to the row's own tracking id. The public URL
- * is derived here, from the configured project, at display time.
+ * Complaints store the storage object path (reports/SL-XXXXXX.jpg) and the
+ * bucket it lives in, never a URL, so the database can pin the path to the
+ * row's own tracking id. The public URL is derived here, at display time.
+ *
+ * Rows created before `photo_bucket` existed resolve to the legacy bucket.
  */
-export function publicPhotoUrl(path) {
+export function publicPhotoUrl(path, bucket) {
   if (!path) return ''
-  return supabase.storage.from(PHOTO_BUCKET).getPublicUrl(path).data.publicUrl
+  return supabase.storage.from(photoBucketName(bucket)).getPublicUrl(path).data.publicUrl
 }
 
 // Phone cameras produce 3-8 MB photos. Downscaling to 1280px keeps
@@ -132,10 +134,92 @@ export async function listNearbyOpenComplaints(complaint, radiusMetres = DUPLICA
     .sort((a, b) => a.distance_m - b.distance_m)
 }
 
+/* ---------------- Server-side submission ---------------- */
+
+export const PHOTO_REJECTED_MESSAGE =
+  'This photo does not appear to show an outdoor streetlight. Please take a clear photograph of the faulty streetlight.'
+
+export const PHOTO_RETAKE_MESSAGE =
+  'We could not confirm a streetlight in that photo. It may be blurry, dark or taken from too far away — please retake it.'
+
+// Server error codes the citizen can act on. Anything else shows its message.
+const FUNCTION_ERROR_MESSAGES = {
+  photo_required: 'Please add a photo of the faulty streetlight.',
+  photo_invalid: 'That file is not a readable JPG, PNG or WebP photo. Please choose another one.',
+  photo_too_large: 'That photo is too large. Please choose a smaller one.',
+  ai_unavailable:
+    'Photo checking is temporarily unavailable, so nothing was saved. Please try again in a moment.',
+  rate_limited: 'Too many attempts from this device. Please wait a few minutes and try again.',
+  network: 'Could not reach the photo checking service. Check your connection and try again.',
+  // Any expired or missing photo check means the photo must be screened again.
+  approval_missing:
+    'The verified photo is no longer available. Please submit again — the photo will be checked once more.',
+  approval_expired:
+    'The photo check expired before the report was saved. Please submit again — the photo will be checked once more.',
+  verification_expired:
+    'The photo check expired before the report was saved. Please submit again — the photo will be checked once more.',
+  photo_mismatch: 'The photo changed after it was checked. Please submit the report again.',
+  conflict: 'This report is already being saved. Open the tracking page in a moment to check it.',
+  throttle_unavailable:
+    'Photo checking is temporarily unavailable, so nothing was saved. Please try again in a moment.',
+  upload_failed: 'The photo could not be stored. Nothing was saved — please try again.',
+  insert_failed:
+    'The report could not be saved. Nothing was kept — please try again, and the photo will be checked once more.',
+  invalid_description: 'Please describe the fault in 5 to 500 characters.',
+  invalid_location: 'That location is not valid. Please capture it again.',
+}
+
+function submissionError(message, code) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
 /**
- * Uploads the photo, then creates the complaint row.
- * If the row insert fails it tries to delete the uploaded photo again, but
- * storage RLS blocks anonymous deletes, so an orphaned file is possible.
+ * Calls the verify-and-submit Edge Function. The browser has no direct INSERT
+ * or upload permission: this function is the only way a complaint is created.
+ *
+ * The project key goes in `apikey` (publishable keys are not JWTs), which is
+ * how the current Supabase client and docs send it.
+ */
+async function callSubmissionFunction(step, formData) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    throw submissionError('The Supabase connection is not configured.', 'not_configured')
+  }
+
+  let response
+  try {
+    response = await fetch(`${SUPABASE_URL}/functions/v1/verify-and-submit?step=${step}`, {
+      method: 'POST',
+      headers: { apikey: SUPABASE_ANON_KEY },
+      body: formData,
+    })
+  } catch {
+    throw submissionError(FUNCTION_ERROR_MESSAGES.network, 'network')
+  }
+
+  let payload = null
+  try {
+    payload = await response.json()
+  } catch {
+    payload = null
+  }
+
+  if (!response.ok) {
+    const code = (payload && payload.error) || 'server_error'
+    const message =
+      FUNCTION_ERROR_MESSAGES[code] ||
+      (payload && payload.message) ||
+      `The report could not be saved (error ${response.status}).`
+    throw submissionError(message, code)
+  }
+
+  return payload || {}
+}
+
+/**
+ * Verifies the photo with AI, stores it, then creates the complaint. All three
+ * steps run on the server; the tracking id only exists once the photo passed.
  * Returns the new tracking id.
  */
 export async function submitComplaint({
@@ -159,35 +243,39 @@ export async function submitComplaint({
   }
 
   report('preparing')
-  const trackingId = createTrackingId()
   const photoBlob = await preparePhoto(photo)
+
+  // 1. AI screening. Nothing is stored and no ID is issued unless this passes.
+  report('verifying')
+  const verifyForm = new FormData()
+  verifyForm.append('photo', photoBlob, 'streetlight.jpg')
+  const verdict = await callSubmissionFunction('verify', verifyForm)
+
+  if (verdict.decision === 'reject') {
+    throw submissionError(PHOTO_REJECTED_MESSAGE, 'photo_rejected')
+  }
+  if (verdict.decision !== 'accept' || !verdict.tracking_id) {
+    throw submissionError(PHOTO_RETAKE_MESSAGE, 'photo_unclear')
+  }
+
+  const trackingId = verdict.tracking_id
+
+  // 2. Store the verified photo. The server refuses without the approval row.
   report('uploading')
-  const photoPath = `reports/${trackingId}.jpg`
+  const uploadForm = new FormData()
+  uploadForm.append('tracking_id', trackingId)
+  uploadForm.append('photo', photoBlob, 'streetlight.jpg')
+  await callSubmissionFunction('upload', uploadForm)
 
-  const { error: uploadError } = await supabase.storage
-    .from(PHOTO_BUCKET)
-    .upload(photoPath, photoBlob, { contentType: 'image/jpeg', upsert: false })
-  if (uploadError) {
-    throw new Error(`Photo upload failed: ${uploadError.message}`)
-  }
-
+  // 3. Create the complaint. The tracking id and photo path are server-chosen.
   report('saving')
-
-  const { error: insertError } = await supabase.from('complaints').insert({
-    tracking_id: trackingId,
-    description: text,
-    // The database requires exactly reports/<this tracking id>.jpg.
-    photo_path: photoPath,
-    latitude,
-    longitude,
-    status: 'submitted',
-    duplicate_warning: duplicateWarning === true,
-  })
-
-  if (insertError) {
-    await supabase.storage.from(PHOTO_BUCKET).remove([photoPath])
-    throw new Error(`Could not save the report: ${insertError.message}`)
-  }
+  const createForm = new FormData()
+  createForm.append('tracking_id', trackingId)
+  createForm.append('description', text)
+  createForm.append('latitude', String(latitude))
+  createForm.append('longitude', String(longitude))
+  createForm.append('duplicate_warning', duplicateWarning === true ? 'true' : 'false')
+  await callSubmissionFunction('create', createForm)
 
   return trackingId
 }
