@@ -1,4 +1,10 @@
 // Photo validation on the actual bytes, not the filename or the declared type.
+//
+// A correct magic number is not proof that the file is a usable photograph. A
+// truncated JPEG or a PNG with no image data can still start with the right
+// bytes, and sending it to the vision model produces an unreliable answer.
+// `isCompleteImage` adds a cheap structural check; it is a corruption gate, not
+// the classifier.
 
 export type ImageType = 'image/jpeg' | 'image/png' | 'image/webp'
 
@@ -23,6 +29,67 @@ export function detectImageType(bytes: Uint8Array): ImageType | null {
   if (riff === 'RIFF' && webp === 'WEBP') return 'image/webp'
 
   return null
+}
+
+function indexOfAscii(bytes: Uint8Array, text: string, from = 0): number {
+  const needle = Array.from(text, (char) => char.charCodeAt(0))
+  const last = bytes.length - needle.length
+  for (let index = from; index <= last; index += 1) {
+    let matched = true
+    for (let offset = 0; offset < needle.length; offset += 1) {
+      if (bytes[index + offset] !== needle[offset]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return index
+  }
+  return -1
+}
+
+/** True when the file has the structure of a complete image of its declared type. */
+export function isCompleteImage(bytes: Uint8Array, mime: ImageType): boolean {
+  if (mime === 'image/jpeg') {
+    if (bytes.length < 4) return false
+    // A JPEG ends with EOI. A truncated upload almost never does.
+    if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return false
+    // Start of frame (SOF0..SOF3, SOF5..SOF15, excluding DHT/JPG/DAC) proves
+    // there is real image data, not just a header.
+    let hasFrame = false
+    for (let index = 2; index + 1 < bytes.length; index += 1) {
+      if (bytes[index] !== 0xff) continue
+      const marker = bytes[index + 1]
+      const isFrame =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc
+      if (isFrame) {
+        hasFrame = true
+        break
+      }
+    }
+    return hasFrame
+  }
+
+  if (mime === 'image/png') {
+    // Signature, IHDR as the first chunk, and an IEND close to the end.
+    if (indexOfAscii(bytes, 'IHDR', 12) !== 12) return false
+    const iend = indexOfAscii(bytes, 'IEND')
+    return iend > 12 && bytes.length - iend <= 16
+  }
+
+  // WebP: RIFF container with a matching size field and one of the image chunks.
+  if (bytes.length < 16) return false
+  const declared =
+    bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)
+  if (declared + 8 > bytes.length) return false
+  return (
+    indexOfAscii(bytes, 'VP8 ') > 0 ||
+    indexOfAscii(bytes, 'VP8L') > 0 ||
+    indexOfAscii(bytes, 'VP8X') > 0
+  )
 }
 
 export async function readPhoto(form: FormData): Promise<PhotoRead> {
@@ -55,6 +122,14 @@ export async function readPhoto(form: FormData): Promise<PhotoRead> {
       status: 415,
       error: 'photo_invalid',
       message: 'That file is not a JPG, PNG or WebP image.',
+    }
+  }
+  if (!isCompleteImage(bytes, mime)) {
+    return {
+      ok: false,
+      status: 415,
+      error: 'photo_invalid',
+      message: 'That image file looks damaged or incomplete. Please choose another photo.',
     }
   }
   return { ok: true, bytes, mime }

@@ -28,6 +28,14 @@ export const ATTEMPT_TIMEOUT_MS = 12000
 /** Below this there is no point starting another model. */
 export const MIN_ATTEMPT_MS = 1500
 
+/**
+ * Models verified against Google's model list (ai.google.dev/gemini-api/docs/models,
+ * checked 2026-11-30). Every entry accepts image input and supports structured
+ * JSON output. Do not add an ID here without confirming both on that page: a
+ * text-only or retired ID would silently force every submission to fail.
+ */
+export const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
+
 export async function screenWithinBudget(options: {
   models: string[]
   budgetMs: number

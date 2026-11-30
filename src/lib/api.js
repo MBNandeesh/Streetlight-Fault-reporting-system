@@ -139,8 +139,17 @@ export async function listNearbyOpenComplaints(complaint, radiusMetres = DUPLICA
 export const PHOTO_REJECTED_MESSAGE =
   'This photo does not appear to show an outdoor streetlight. Please take a clear photograph of the faulty streetlight.'
 
-export const PHOTO_RETAKE_MESSAGE =
-  'We could not confirm a streetlight in that photo. It may be blurry, dark or taken from too far away — please retake it.'
+export const PHOTO_INDOOR_MESSAGE =
+  'That photo shows an indoor light. Please photograph the streetlight or lamp post outside, beside the road.'
+
+export const PHOTO_RETAKE_MESSAGE = 'Photo unclear. Please upload a clearer streetlight photograph.'
+
+/** Message for a photo the server refused, chosen from the category it returned. */
+function rejectionMessage(category) {
+  if (category === 'indoor_light') return PHOTO_INDOOR_MESSAGE
+  if (category === 'unrelated') return PHOTO_REJECTED_MESSAGE
+  return PHOTO_RETAKE_MESSAGE
+}
 
 // Server error codes the citizen can act on. Anything else shows its message.
 const FUNCTION_ERROR_MESSAGES = {
@@ -149,6 +158,8 @@ const FUNCTION_ERROR_MESSAGES = {
   photo_too_large: 'That photo is too large. Please choose a smaller one.',
   ai_unavailable:
     'Photo checking is temporarily unavailable, so nothing was saved. Please try again in a moment.',
+  not_deployed:
+    'Photo checking is not available on this deployment yet, so nothing was saved. Please try again later.',
   rate_limited: 'Too many attempts from this device. Please wait a few minutes and try again.',
   network: 'Could not reach the photo checking service. Check your connection and try again.',
   // Any expired or missing photo check means the photo must be screened again.
@@ -169,9 +180,10 @@ const FUNCTION_ERROR_MESSAGES = {
   invalid_location: 'That location is not valid. Please capture it again.',
 }
 
-function submissionError(message, code) {
+function submissionError(message, code, category) {
   const error = new Error(message)
   error.code = code
+  if (category) error.category = category
   return error
 }
 
@@ -206,9 +218,13 @@ async function callSubmissionFunction(step, formData) {
   }
 
   if (!response.ok) {
-    const code = (payload && payload.error) || 'server_error'
+    const code =
+      (payload && payload.error) ||
+      // The Supabase gateway answers a missing function with {code: NOT_FOUND}.
+      (payload && payload.code === 'NOT_FOUND' ? 'not_deployed' : 'server_error')
     const message =
       FUNCTION_ERROR_MESSAGES[code] ||
+      (payload && payload.code === 'NOT_FOUND' ? FUNCTION_ERROR_MESSAGES.not_deployed : null) ||
       (payload && payload.message) ||
       `The report could not be saved (error ${response.status}).`
     throw submissionError(message, code)
@@ -252,10 +268,10 @@ export async function submitComplaint({
   const verdict = await callSubmissionFunction('verify', verifyForm)
 
   if (verdict.decision === 'reject') {
-    throw submissionError(PHOTO_REJECTED_MESSAGE, 'photo_rejected')
+    throw submissionError(rejectionMessage(verdict.category), 'photo_rejected', verdict.category)
   }
   if (verdict.decision !== 'accept' || !verdict.tracking_id) {
-    throw submissionError(PHOTO_RETAKE_MESSAGE, 'photo_unclear')
+    throw submissionError(PHOTO_RETAKE_MESSAGE, 'photo_unclear', verdict.category || 'unclear')
   }
 
   const trackingId = verdict.tracking_id

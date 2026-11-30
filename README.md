@@ -74,6 +74,22 @@ only then uses the service-role key, which never leaves the function.
 
 `GEMINI_MODEL` is optional and defaults to `gemini-3.8-flash`; the function falls back to
 `gemini-3.6-flash` and `gemini-3.5-flash-lite` when that model is unavailable on your key.
+`VERIFY_ACCEPT_CONFIDENCE` is optional and defaults to `0.7`: the minimum self-reported
+confidence for an `outdoor_streetlight` verdict to be accepted. Raise it if unrelated images get
+through, lower it if genuine streetlights are refused, and re-measure with
+`supabase/functions/verify-and-submit/eval/README.md` after either change.
+
+Confirm the deployed function answers before touching the frontend. A `404` with
+`{"code":"NOT_FOUND","message":"Requested function was not found"}` means it is not deployed (or
+the name is wrong), and the app will refuse every submission with a "photo checking is not
+available" message — that is fail-closed behaviour, not a bug in the photo check.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  "$SUPABASE_URL/functions/v1/verify-and-submit?step=verify" \
+  -H "apikey: $SUPABASE_ANON_KEY"
+# 400 photo_required = deployed and reachable; 404 = not deployed
+```
 
 ### Two-phase rollout
 

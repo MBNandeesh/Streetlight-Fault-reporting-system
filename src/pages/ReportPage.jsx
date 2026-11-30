@@ -9,9 +9,16 @@ const MAX_DESCRIPTION = 500
 const STAGE_LABELS = {
   nearby: 'Checking nearby reports…',
   preparing: 'Preparing photo…',
-  verifying: 'Checking photo with AI…',
+  verifying: 'Checking whether this is an outdoor streetlight…',
   uploading: 'Uploading verified photo…',
   saving: 'Saving complaint…',
+}
+
+// The server classifies the photo; the label here only explains the refusal.
+const REJECTION_TITLES = {
+  indoor_light: 'That looks like an indoor light',
+  unrelated: 'Photo not accepted',
+  unclear: 'Photo unclear',
 }
 
 export default function ReportPage() {
@@ -139,7 +146,11 @@ export default function ReportPage() {
       setTrackingId(id)
     } catch (submitError) {
       if (submitError.code === 'photo_rejected' || submitError.code === 'photo_unclear') {
-        setRejection({ code: submitError.code, message: submitError.message })
+        setRejection({
+          code: submitError.code,
+          category: submitError.category || 'unclear',
+          message: submitError.message,
+        })
         setError('')
       } else {
         setRejection(null)
@@ -477,7 +488,9 @@ export default function ReportPage() {
         {rejection && (
           <div className="rejection-box" role="alert">
             <p className="rejection-label">
-              {rejection.code === 'photo_unclear' ? 'Photo not clear enough' : 'Photo not accepted'}
+              {rejection.code === 'photo_unclear'
+                ? REJECTION_TITLES.unclear
+                : REJECTION_TITLES[rejection.category] || REJECTION_TITLES.unrelated}
             </p>
             <p>{rejection.message}</p>
             <p className="hint">

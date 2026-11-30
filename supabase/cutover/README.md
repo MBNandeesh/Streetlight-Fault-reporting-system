@@ -130,6 +130,7 @@ same command that prepares the new one.
 | `GEMINI_API_KEY` | Required. Server-side only. | — |
 | `ALLOWED_ORIGIN` | Comma-separated CORS allowlist. | production Vercel domain + localhost:5173 |
 | `GEMINI_MODEL` | Primary vision model. | `gemini-3.8-flash` |
+| `VERIFY_ACCEPT_CONFIDENCE` | Minimum confidence for accepting an `outdoor_streetlight` verdict (clamped to 0.5–0.95). | `0.7` |
 | `GEMINI_BUDGET_MS` | Total screening deadline. | `30000` |
 | `VERIFY_LIMIT_PER_IP` | Checks per hashed IP per 10 min. | `8` |
 | `VERIFY_GLOBAL_LIMIT` | Checks per project per hour. | `120` |

@@ -17,6 +17,7 @@
 //   ALLOWED_ORIGIN            optional comma-separated CORS allowlist
 //   GEMINI_MODEL              optional primary model
 //   GEMINI_BUDGET_MS          optional total screening budget (default 30 s)
+//   VERIFY_ACCEPT_CONFIDENCE  optional acceptance threshold (default 0.7)
 //   VERIFY_LIMIT_PER_IP       optional per-IP checks per 10 min (default 8)
 //   VERIFY_GLOBAL_LIMIT       optional project-wide checks per hour (default 120)
 //   TRUSTED_IP_HEADER         optional; only change if your proxy overwrites it
@@ -31,6 +32,7 @@ import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2'
 import { corsHeaders, parseAllowedOrigins } from './lib/cors.ts'
 import { createComplaint } from './lib/create.ts'
 import {
+  DEFAULT_MODELS,
   DEFAULT_SCREEN_BUDGET_MS,
   screenWithinBudget,
   type AttemptResult,
@@ -42,9 +44,14 @@ import {
   sha256Hex,
   type ImageType,
 } from './lib/photo.ts'
+import { PHOTO_PROMPT, VERDICT_SCHEMA } from './lib/prompt.ts'
 import { claimVerifySlot, purgeExpiredApprovals } from './lib/throttle.ts'
 import { performUpload, type ApprovalView } from './lib/upload.ts'
-import { decideVerdict, parseVerdict } from './lib/verdict.ts'
+import {
+  decideVerdict,
+  parseVerdict,
+  resolveAcceptThreshold,
+} from './lib/verdict.ts'
 
 /**
  * Verified-photo bucket. Public READ so the UI can render photos, but it has no
@@ -63,45 +70,6 @@ const VERIFY_WINDOW_SECONDS = 600
 const GLOBAL_WINDOW_SECONDS = 3600
 const RETENTION_HOURS = 24
 const CLEANUP_BATCH = 500
-
-const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
-
-const PHOTO_PROMPT = `You screen photographs submitted to a municipal streetlight fault reporting system.
-
-Decide whether the photo is usable evidence of an OUTDOOR PUBLIC STREETLIGHT: the pole, the arm, the light fixture/head, or the lamp along a public road, path or public space.
-
-Classify the photo into exactly one category:
-- "outdoor_streetlight": an outdoor streetlight pole, arm, fixture or lamp along a public road or public space is clearly visible.
-- "indoor_light": an indoor ceiling light, tube light, room lamp, table lamp or other household lighting, or a room interior.
-- "unrelated": no streetlight at all, for example a person, animal, food, a vehicle close-up, a document, a screenshot or an unrelated object.
-- "unclear": a streetlight might be present but the photo is too blurry, too dark, badly framed or otherwise ambiguous.
-
-Rules:
-- A lit indoor ceiling tube light is "indoor_light" even when it is bright.
-- A night photo with a visible pole and lamp is "outdoor_streetlight" even when it is dim.
-- Screenshots, photos of screens, memes and text are "unrelated".
-- Do not guess. If you cannot identify streetlight infrastructure with confidence, use "unclear".
-
-accepted is true only when the category is "outdoor_streetlight".
-confidence is your certainty in the category, from 0 to 1.
-reason is one short factual sentence under 200 characters describing what you see.
-
-You are not diagnosing an electrical fault. Only judge whether the photo shows outdoor streetlight infrastructure.`
-
-const VERDICT_SCHEMA = {
-  type: 'object',
-  properties: {
-    accepted: { type: 'boolean' },
-    category: {
-      type: 'string',
-      enum: ['outdoor_streetlight', 'indoor_light', 'unrelated', 'unclear'],
-    },
-    confidence: { type: 'number' },
-    reason: { type: 'string' },
-  },
-  required: ['accepted', 'category', 'confidence', 'reason'],
-  propertyOrdering: ['accepted', 'category', 'confidence', 'reason'],
-}
 
 /* ------------------------------------------------------------
  * Small helpers
@@ -207,7 +175,9 @@ function makeAttempt(bytes: Uint8Array, mime: ImageType, apiKey: string) {
             ],
             generationConfig: {
               temperature: 0,
-              maxOutputTokens: 512,
+              // Room for a thinking model's reasoning plus the JSON answer;
+              // too small a cap truncates the verdict and fails every photo.
+              maxOutputTokens: 1024,
               responseMimeType: 'application/json',
               responseSchema: VERDICT_SCHEMA,
             },
@@ -352,8 +322,16 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
     )
   }
 
-  const decision = decideVerdict(screening.verdict)
+  // Server-side acceptance rule. The model's own flag is one input, not the
+  // decision: an indoor light is rejected however confident the model is.
+  const threshold = resolveAcceptThreshold(Deno.env.get('VERIFY_ACCEPT_CONFIDENCE'))
+  const decision = decideVerdict(screening.verdict, threshold)
+
   if (decision !== 'accept') {
+    // Diagnostics for the operator, never the photo or raw model text.
+    console.info(
+      `[verify-and-submit] photo ${decision} category=${screening.verdict.category} confidence=${screening.verdict.confidence} threshold=${threshold}`,
+    )
     // No tracking id, no object, no row, and no raw model text.
     return reply(200, {
       decision,
