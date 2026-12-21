@@ -710,7 +710,7 @@ returns table (
 )
 language sql
 stable
-security_definer
+security definer
 set search_path = ''
 as $$
   select c.tracking_id, c.description, c.photo_path, c.photo_bucket,
@@ -750,4 +750,4 @@ begin
 end;
 $$;
 revoke all on function public.set_complaint_review(text, text, text[], text) from public, anon;
-grant execute on function public.set_complaint_review(text, text, text[]) to authenticated;
+grant execute on function public.set_complaint_review(text, text, text[], text) to authenticated;
