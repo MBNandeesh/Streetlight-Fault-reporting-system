@@ -150,18 +150,29 @@ create table if not exists public.admin_users (
 
 alter table public.admin_users enable row level security;
 
+-- Admin membership is self-readable only. This lets is_admin() run
+-- as SECURITY INVOKER without exposing the allow-list to other users.
+revoke all on table public.admin_users from anon, authenticated;
+grant select on table public.admin_users to authenticated;
+drop policy if exists "users can read own admin membership" on public.admin_users;
+create policy "users can read own admin membership"
+  on public.admin_users for select
+  to authenticated
+  using (user_id = (select auth.uid()));
+
 create or replace function public.is_admin()
 returns boolean
 language sql
 stable
-security definer
+security invoker
 set search_path = ''
-as $$
+as $
   select exists(
-    select 1 from public.admin_users where user_id = auth.uid()
+    select 1 from public.admin_users where user_id = (select auth.uid())
   );
-$$;
+$;
 
+revoke all on function public.is_admin() from public, anon;
 grant execute on function public.is_admin() to authenticated;
 
 -- ------------------------------------------------------------
@@ -467,6 +478,7 @@ as $$
   limit 1;
 $$;
 
+revoke all on function public.track_complaint(text) from public;
 grant execute on function public.track_complaint(text) to anon, authenticated;
 
 -- ------------------------------------------------------------
@@ -524,6 +536,7 @@ begin
 end;
 $$;
 
+revoke all on function public.nearby_open_reports(double precision, double precision, integer) from public;
 grant execute on function public.nearby_open_reports(double precision, double precision, integer)
   to anon, authenticated;
 
@@ -720,6 +733,7 @@ as $$
   where c.tracking_id = upper(trim(p_tracking_id))
   limit 1;
 $$;
+revoke all on function public.track_complaint(text) from public;
 grant execute on function public.track_complaint(text) to anon, authenticated;
 
 drop function if exists public.set_complaint_review(text, text, text[]);
@@ -732,7 +746,7 @@ create or replace function public.set_complaint_review(
 )
 returns void
 language plpgsql
-security definer
+security invoker
 set search_path = ''
 as $$
 begin
