@@ -88,7 +88,7 @@ test('per-attempt timeout is capped by the remaining budget', async () => {
 
   await screenWithinBudget({
     models: ['primary', 'fallback'],
-    budgetMs: 20000,
+    budgetMs: 35000,
     now: () => clock,
     attempt: async (_model, timeoutMs) => {
       timeouts.push(timeoutMs)
@@ -97,7 +97,7 @@ test('per-attempt timeout is capped by the remaining budget', async () => {
     },
   })
 
-  assert.deepEqual(timeouts, [12000, 8000])
+  assert.deepEqual(timeouts, [20000, 15000])
   assert.ok(timeouts[0] <= ATTEMPT_TIMEOUT_MS)
   assert.ok(timeouts[1] < ATTEMPT_TIMEOUT_MS)
 })
