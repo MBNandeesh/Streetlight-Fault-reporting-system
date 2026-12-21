@@ -815,6 +815,88 @@ select.input {
   display: block;
 }
 
+.camera-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.78);
+}
+
+.camera-panel {
+  width: min(680px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 16px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgba(15, 23, 42, 0.35);
+}
+
+.camera-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.camera-heading h2 {
+  margin: 0;
+}
+
+.camera-live-wrap {
+  position: relative;
+  overflow: hidden;
+  min-height: 240px;
+  border-radius: var(--radius-sm);
+  background: #111827;
+}
+
+.camera-live,
+.camera-preview {
+  width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  background: #111827;
+  border-radius: var(--radius-sm);
+  display: block;
+}
+
+.camera-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: white;
+  background: rgba(17, 24, 39, 0.55);
+}
+
+.camera-actions {
+  margin-top: 12px;
+}
+
+@media (max-width: 560px) {
+  .camera-modal {
+    padding: 0;
+  }
+
+  .camera-panel {
+    width: 100%;
+    min-height: 100vh;
+    max-height: 100vh;
+    border-radius: 0;
+  }
+
+  .camera-live-wrap,
+  .camera-preview {
+    max-height: 72vh;
+  }
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

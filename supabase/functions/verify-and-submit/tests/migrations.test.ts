@@ -17,6 +17,43 @@ const PHASE_B = readFileSync(
 )
 const SCHEMA = readFileSync(new URL('../../../schema.sql', import.meta.url), 'utf8')
 const README = readFileSync(new URL('../../../../README.md', import.meta.url), 'utf8')
+const PHASE_C = readFileSync(
+  new URL('../../../migrations/20261221103000_phase_c_strong_photo_verification.sql', import.meta.url),
+  'utf8',
+)
+
+test('Phase C adds review lifecycle and browser-inaccessible internal tables', () => {
+  assert.match(PHASE_C, /review_state text not null default 'not_required'/)
+  assert.match(PHASE_C, /'not_required', 'pending', 'approved', 'rejected'/)
+  assert.match(PHASE_C, /create table if not exists public\.photo_fingerprints/)
+  assert.match(PHASE_C, /create table if not exists public\.photo_capture_sessions/)
+  assert.match(PHASE_C, /revoke all on table public\.photo_fingerprints from anon, authenticated/)
+  assert.match(PHASE_C, /revoke all on table public\.photo_capture_sessions from anon, authenticated/)
+})
+
+test('Phase C preserves admin review authorization', () => {
+  assert.match(PHASE_C, /create or replace function public\.set_complaint_review/)
+  assert.match(PHASE_C, /public\.is_admin\(\)/)
+  assert.match(PHASE_C, /grant execute on function public\.set_complaint_review/)
+  assert.match(PHASE_C, /p_review_note text/)
+  assert.match(PHASE_C, /review_note = nullif/)
+  assert.match(PHASE_C, /char_length\(p_review_note\) > 500/)
+})
+
+test('Phase C drops likely review RPC overloads before recreation', () => {
+  assert.match(PHASE_C, /drop function if exists public\.set_complaint_review\(text, text, text\[\]\)/)
+  assert.match(PHASE_C, /drop function if exists public\.set_complaint_review\(text, text, text\[\], text\)/)
+  assert.match(PHASE_C, /references public\.complaints\(tracking_id\)[\s\S]*on delete cascade/)
+})
+
+test('Phase C keeps internal photo and review tables browser-inaccessible', () => {
+  for (const table of ['photo_fingerprints', 'photo_capture_sessions']) {
+    assert.match(PHASE_C, new RegExp(`revoke all on table public\\.${table} from anon, authenticated`))
+  }
+  assert.match(PHASE_A, /revoke all on table public\.photo_approvals from anon, authenticated/)
+  assert.match(PHASE_C, /enable row level security/)
+  assert.doesNotMatch(PHASE_C, /create policy[\s\S]*photo_(approvals|fingerprints|capture_sessions)/)
+})
 
 test('Phase A adds the bucket column and the verified bucket', () => {
   assert.match(PHASE_A, /add column if not exists photo_bucket text not null default 'streetlight-photos'/)

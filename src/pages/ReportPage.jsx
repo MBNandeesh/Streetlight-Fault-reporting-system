@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { findNearbyOpenReports, submitComplaint } from '../lib/api'
 import { statusLabel } from '../lib/statuses'
 import { formatCoords, mapLink } from '../lib/format'
+import CameraCapture from '../components/CameraCapture'
 
 const MIN_DESCRIPTION = 5
 const MAX_DESCRIPTION = 500
@@ -39,6 +40,9 @@ export default function ReportPage() {
   const [checkFailure, setCheckFailure] = useState(null) // duplicate check failed; offer to submit anyway
   const [warned, setWarned] = useState(false) // citizen chose to continue
   const [trackingId, setTrackingId] = useState('')
+  const [reviewState, setReviewState] = useState('not_required')
+  const [photoSource, setPhotoSource] = useState('')
+  const [cameraOpen, setCameraOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const fileInputRef = useRef(null)
   const copyTimer = useRef(null)
@@ -61,7 +65,18 @@ export default function ReportPage() {
     const file = event.target.files && event.target.files[0]
     setError('')
     setRejection(null)
-    if (file) setPhoto(file)
+    if (file) {
+      setPhoto(file)
+      setPhotoSource('gallery')
+    }
+  }
+
+  function handleCameraCapture(blob) {
+    setPhoto(blob)
+    setPhotoSource('camera')
+    setCameraOpen(false)
+    setError('')
+    setRejection(null)
   }
 
   function captureLocation() {
@@ -135,15 +150,17 @@ export default function ReportPage() {
   async function save(location, acknowledged) {
     setStage('preparing')
     try {
-      const id = await submitComplaint({
+      const result = await submitComplaint({
         description,
         photo,
         latitude: location.latitude,
         longitude: location.longitude,
         duplicateWarning: acknowledged,
+        photoSource,
         onStage: setStage,
       })
-      setTrackingId(id)
+      setTrackingId(result.trackingId)
+      setReviewState(result.reviewState)
     } catch (submitError) {
       if (submitError.code === 'photo_rejected' || submitError.code === 'photo_unclear') {
         setRejection({
@@ -215,7 +232,9 @@ export default function ReportPage() {
 
   function resetForm() {
     setTrackingId('')
+    setReviewState('not_required')
     setPhoto(null)
+    setPhotoSource('')
     setDescription('')
     setCoords(null)
     setManualLat('')
@@ -248,7 +267,9 @@ export default function ReportPage() {
           </span>
           <h1>Report submitted</h1>
           <p className="muted">
-            Save this tracking ID. You need it to check the complaint status later.
+            {reviewState === 'pending'
+              ? 'This image was submitted for authorized manual review and is not represented as fully AI-verified.'
+              : 'Save this tracking ID. You need it to check the complaint status later.'}
           </p>
           <p className="tracking-id mono">{trackingId}</p>
           <div className="button-row">
@@ -270,6 +291,9 @@ export default function ReportPage() {
 
   return (
     <div className="page page-narrow">
+      {cameraOpen && (
+        <CameraCapture onCapture={handleCameraCapture} onClose={() => setCameraOpen(false)} />
+      )}
       <div className="page-heading">
         <h1>Report a streetlight fault</h1>
         <p className="muted">
@@ -307,19 +331,34 @@ export default function ReportPage() {
               className="visually-hidden"
               type="file"
               accept="image/*"
-              capture="environment"
               onChange={handlePhotoChange}
             />
-            <button
-              type="button"
-              className="btn btn-secondary btn-block"
-              onClick={() => fileInputRef.current && fileInputRef.current.click()}
-              disabled={submitting}
-            >
-              {photo ? 'Change photo' : 'Take or choose photo'}
-            </button>
+            {photoSource && (
+              <p className="hint">Source: {photoSource === 'camera' ? 'Camera' : 'Gallery'}.</p>
+            )}
+            <div className="button-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setCameraOpen(true)}
+                disabled={submitting}
+              >
+                Open camera
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => fileInputRef.current && fileInputRef.current.click()}
+                disabled={submitting}
+              >
+                {photo ? 'Choose another from gallery' : 'Choose from gallery'}
+              </button>
+            </div>
           </div>
-          <p className="hint">Large photos are resized automatically before upload.</p>
+          <p className="hint">
+            Camera and gallery source labels are submission metadata, not proof of authenticity.
+            Large photos are resized automatically before upload.
+          </p>
         </div>
 
         <div className="field">

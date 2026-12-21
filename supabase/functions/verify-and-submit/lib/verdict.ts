@@ -6,22 +6,52 @@
 // operator. A model that claims "accepted: true" for an indoor light is
 // rejected here, because the category is checked first.
 
-export type Category = 'outdoor_streetlight' | 'indoor_light' | 'unrelated' | 'unclear'
+export type Category =
+  | 'outdoor_streetlight'
+  | 'indoor_light'
+  | 'unrelated'
+  | 'screenshot'
+  | 'screen_photo'
+  | 'printed_photo'
+  | 'blurry_insufficient'
+  | 'unclear'
+
+export type AiDecision = 'ACCEPT' | 'REJECT' | 'MANUAL_REVIEW'
+export type SuspiciousSignal =
+  | 'suspected_stock'
+  | 'suspected_ai_generated'
+  | 'suspected_manipulation'
+  | 'none'
 
 export type Verdict = {
   accepted: boolean
   category: Category
   confidence: number
   reason: string
+  decision?: AiDecision
+  suspicious_signals?: SuspiciousSignal[]
+  requires_manual_review?: boolean
 }
 
-export type Decision = 'accept' | 'reject' | 'retake'
+export type Decision = 'accept' | 'reject' | 'retake' | 'manual_review'
 
 export const CATEGORIES: Category[] = [
   'outdoor_streetlight',
   'indoor_light',
   'unrelated',
+  'screenshot',
+  'screen_photo',
+  'printed_photo',
+  'blurry_insufficient',
   'unclear',
+]
+
+export const DECISIONS: AiDecision[] = ['ACCEPT', 'REJECT', 'MANUAL_REVIEW']
+export const SUSPICIOUS_SIGNALS: SuspiciousSignal[] = [
+  'suspected_stock',
+  'suspected_ai_generated',
+  'suspected_manipulation',
+  'none',
 ]
 
 /**
@@ -63,6 +93,30 @@ export function parseVerdict(text: string): Verdict | null {
   if (raw.confidence < 0 || raw.confidence > 1) return null
   if (typeof raw.reason !== 'string') return null
 
+  const hasNewContract =
+    typeof raw.decision === 'string' ||
+    Array.isArray(raw.suspicious_signals) ||
+    typeof raw.requires_manual_review === 'boolean'
+
+  if (hasNewContract) {
+    if (typeof raw.decision !== 'string' || !DECISIONS.includes(raw.decision as AiDecision)) return null
+    if (!Array.isArray(raw.suspicious_signals)) return null
+    if (!raw.suspicious_signals.every((signal) =>
+      typeof signal === 'string' && SUSPICIOUS_SIGNALS.includes(signal as SuspiciousSignal)
+    )) return null
+    if (typeof raw.requires_manual_review !== 'boolean') return null
+
+    return {
+      accepted: raw.accepted,
+      category: raw.category as Category,
+      confidence: raw.confidence,
+      reason: raw.reason.trim().slice(0, 300),
+      decision: raw.decision as AiDecision,
+      suspicious_signals: raw.suspicious_signals as SuspiciousSignal[],
+      requires_manual_review: raw.requires_manual_review,
+    }
+  }
+
   return {
     accepted: raw.accepted,
     category: raw.category as Category,
@@ -84,8 +138,25 @@ export function decideVerdict(
   verdict: Verdict,
   threshold: number = DEFAULT_ACCEPT_CONFIDENCE,
 ): Decision {
+  if (verdict.decision === 'MANUAL_REVIEW' || verdict.requires_manual_review) return 'manual_review'
+  if (verdict.decision === 'REJECT') return 'reject'
+  if (verdict.decision === 'ACCEPT') {
+    if (
+      verdict.category === 'outdoor_streetlight'
+      && verdict.accepted
+      && verdict.confidence >= threshold
+    ) return 'accept'
+    return 'retake'
+  }
   if (verdict.category === 'unclear') return 'retake'
-  if (verdict.category === 'indoor_light' || verdict.category === 'unrelated') return 'reject'
+  if (
+    verdict.category === 'indoor_light'
+    || verdict.category === 'unrelated'
+    || verdict.category === 'screenshot'
+    || verdict.category === 'screen_photo'
+    || verdict.category === 'printed_photo'
+  ) return 'reject'
+  if (verdict.category === 'blurry_insufficient') return 'retake'
   if (verdict.category === 'outdoor_streetlight') {
     // `accepted: false` from the model is a real signal, not noise: a photo it
     // flags as not accepted must not become evidence because the category

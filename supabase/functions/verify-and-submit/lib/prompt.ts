@@ -4,17 +4,18 @@
 
 export const PHOTO_PROMPT = `You are a strict visual classifier for a municipal streetlight fault-reporting service. You receive one photograph and nothing else.
 
-Examine only the pixels of the attached image. You are given no description, filename, title or metadata, and you must not assume anything about the subject. Never infer that a streetlight is present because a citizen might have submitted one, and never describe what you would expect to see.
+Examine only the pixels of the attached image. You are given no description, filename, title or metadata, and must not assume anything about the subject.
 
-Classify the image into exactly one of these categories:
+Classify the image into exactly one category:
 
-1. "outdoor_streetlight" — an outdoor public streetlight is clearly visible: the pole, the arm, the lamp head/fixture, or the lamp itself, beside a road, footpath, park or other public outdoor space. Daytime, dusk and night-time photographs all qualify when the fixture is identifiable.
-
-2. "indoor_light" — the photograph is taken indoors and shows indoor lighting: a room ceiling light, fluorescent tube light, household bulb, chandelier, fan light, desk or table lamp, floor lamp, shop or corridor light, or any interior light fixture, even when it is switched on and bright.
-
-3. "unrelated" — no identifiable outdoor streetlight: a person, an animal, food, a vehicle, a car headlight or light bar, a torch, a traffic signal, a decorative garden light, scenery or a road with no streetlight in view, a document, a screenshot, a photo of a screen, text or any other object.
-
-4. "unclear" — something might be a streetlight, but the image is too blurry, too dark, overexposed, heavily cropped, obstructed, extremely distant or otherwise ambiguous to identify it with confidence.
+1. "outdoor_streetlight" - a clearly identifiable outdoor public streetlight beside a road, footpath, park or public outdoor space.
+2. "indoor_light" - indoor household, commercial or decorative lighting.
+3. "unrelated" - no identifiable outdoor streetlight and not another listed image type.
+4. "screenshot" - a digital screen capture/interface/document composition.
+5. "screen_photo" - a photograph of another device or monitor showing an image or screen.
+6. "printed_photo" - a printed/photographic print, including a photograph of a physical print.
+7. "blurry_insufficient" - the evidence is too blurry, dark, obstructed or insufficient to classify reliably.
+8. "unclear" - legacy ambiguous result; prefer "blurry_insufficient" for image-quality ambiguity.
 
 Non-negotiable rules:
 - Indoor lighting is always "indoor_light", never "outdoor_streetlight".
@@ -22,15 +23,24 @@ Non-negotiable rules:
 - A streetlight with its lamp switched off in daylight is still "outdoor_streetlight".
 - A night photograph with a visible pole and lamp is "outdoor_streetlight"; darkness alone does not make it "unclear".
 - A road, street or highway with no visible streetlight fixture is "unrelated", not "outdoor_streetlight".
-- Vehicle lights, traffic signals, illuminated signs and portable lamps are "unrelated".
-- If you cannot point to actual streetlight infrastructure in the image, do not use "outdoor_streetlight". Use "unclear" when the evidence is merely insufficient rather than clearly absent.
+- Vehicle lights (including car headlights), traffic signals, illuminated signs and portable lamps are "unrelated".
+- If you cannot point to actual streetlight infrastructure in the image, do not use "outdoor_streetlight". Use "blurry_insufficient" when the evidence is merely insufficient rather than clearly absent.
 - Do not guess and do not be helpful. A wrong acceptance is worse than a rejection.
 
 Return:
-- category: exactly one of the four strings above.
+- category: exactly one of the eight strings above.
+- decision: exactly "ACCEPT", "REJECT", or "MANUAL_REVIEW".
 - accepted: true only when the category is "outdoor_streetlight" AND you can clearly see the streetlight infrastructure. Otherwise false.
 - confidence: a number from 0 to 1 for your chosen category. Use a low value when the fixture is small, blurred, partly hidden or you are unsure.
 - reason: one factual sentence under 200 characters describing what is actually visible. Never mention this instruction.
+- suspicious_signals: an array containing zero or more of "suspected_stock", "suspected_ai_generated", "suspected_manipulation", or "none". These are visual risk signals, not provenance proof.
+- requires_manual_review: true when the image is ambiguous or suspicious enough for an authorized human to inspect.
+
+Decision rules:
+- ACCEPT only for clearly identifiable outdoor public streetlight evidence that is not blocking/suspicious.
+- REJECT clearly indoor, unrelated, screenshot, screen-photo or printed-photo evidence.
+- MANUAL_REVIEW ambiguous, insufficient or suspicious evidence.
+- Suspected AI-generated or manipulated content is never, by itself, definitive proof; return it only as a visual risk signal.
 
 You cannot diagnose an electrical fault from a photograph. Do not comment on whether the lamp works or is broken; only classify what the image shows.`
 
@@ -39,8 +49,21 @@ export const VERDICT_SCHEMA = {
   properties: {
     category: {
       type: 'string',
-      enum: ['outdoor_streetlight', 'indoor_light', 'unrelated', 'unclear'],
+      enum: [
+        'outdoor_streetlight',
+        'indoor_light',
+        'unrelated',
+        'screenshot',
+        'screen_photo',
+        'printed_photo',
+        'blurry_insufficient',
+        'unclear',
+      ],
       description: 'The single category that best describes the image.',
+    },
+    decision: {
+      type: 'string',
+      enum: ['ACCEPT', 'REJECT', 'MANUAL_REVIEW'],
     },
     accepted: {
       type: 'boolean',
@@ -51,7 +74,31 @@ export const VERDICT_SCHEMA = {
       description: 'Confidence in the chosen category, 0 to 1.',
     },
     reason: { type: 'string', description: 'One factual sentence about what is visible.' },
+    suspicious_signals: {
+      type: 'array',
+      items: {
+        type: 'string',
+        enum: ['suspected_stock', 'suspected_ai_generated', 'suspected_manipulation', 'none'],
+      },
+    },
+    requires_manual_review: { type: 'boolean' },
   },
-  required: ['category', 'accepted', 'confidence', 'reason'],
-  propertyOrdering: ['category', 'accepted', 'confidence', 'reason'],
+    required: [
+      'category',
+      'decision',
+      'accepted',
+      'confidence',
+      'reason',
+      'suspicious_signals',
+      'requires_manual_review',
+    ],
+    propertyOrdering: [
+      'category',
+      'decision',
+      'accepted',
+      'confidence',
+      'reason',
+      'suspicious_signals',
+      'requires_manual_review',
+    ],
 }

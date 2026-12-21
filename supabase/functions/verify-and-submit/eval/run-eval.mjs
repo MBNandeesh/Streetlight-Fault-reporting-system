@@ -7,7 +7,7 @@
 //   GEMINI_API_KEY=... node supabase/functions/verify-and-submit/eval/run-eval.mjs
 //
 // Layout: eval/images/<expected category>/<file>, where <expected category> is
-// one of outdoor_streetlight, indoor_light, unrelated. Files are classified by
+// a supported folder name. Files are classified by
 // the folder they sit in. Never paste the key into the repository.
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -26,7 +26,18 @@ const IMAGES = process.env.EVAL_IMAGES || join(HERE, 'images')
 const MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
 const THRESHOLD = resolveAcceptThreshold(process.env.VERIFY_ACCEPT_CONFIDENCE)
 const KEY = process.env.GEMINI_API_KEY
-const CATEGORIES = ['outdoor_streetlight', 'indoor_light', 'unrelated']
+const CATEGORIES = [
+  'outdoor_streetlight',
+  'indoor_light',
+  'unrelated',
+  'screenshot',
+  'screen_photo',
+  'printed_photo',
+  'stock_photo',
+  'ai_generated',
+  'manipulated',
+  'blurry',
+]
 
 if (!KEY) {
   console.error('GEMINI_API_KEY is not set. Export it in your own terminal; never commit it.')
@@ -145,5 +156,17 @@ false rejection rate (FRR): ${rate(falseNegative, positives)}
 precision: ${rate(truePositive, truePositive + falsePositive)}
 recall:    ${rate(truePositive, positives)}
 `)
+
+const predictedLabels = ['outdoor_streetlight', 'reject_manual_review', 'error']
+console.log('confusion matrix (actual rows / binary outcome columns):')
+console.log(`${pad('actual', 24)}${pad('accepted', 12)}${pad('not accepted', 14)}${pad('error', 8)}`)
+for (const category of CATEGORIES) {
+  const categoryRows = rows.filter((row) => row[1] === category)
+  const accepted = categoryRows.filter((row) => row[3] === 'accepted').length
+  const notAccepted = categoryRows.filter((row) => row[3] !== 'accepted' && !String(row[2]).startsWith('ERROR')).length
+  const errored = categoryRows.filter((row) => String(row[2]).startsWith('ERROR')).length
+  console.log(`${pad(category, 24)}${pad(accepted, 12)}${pad(notAccepted, 14)}${pad(errored, 8)}`)
+}
+console.log(`\npredicted labels: ${predictedLabels.join(', ')}`)
 
 process.exit(errors === 0 && falsePositive === 0 && falseNegative === 0 ? 0 : 1)

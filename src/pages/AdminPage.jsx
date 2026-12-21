@@ -7,6 +7,7 @@ import {
   listNearbyOpenComplaints,
   onAuthChange,
   publicPhotoUrl,
+  setComplaintReview,
   signInAdmin,
   signOutAdmin,
   updateComplaint,
@@ -15,7 +16,11 @@ import { formatCoords, formatDateTime, mapLink } from '../lib/format'
 import { STATUS_OPTIONS, statusLabel } from '../lib/statuses'
 import StatusBadge from '../components/StatusBadge'
 
-const FILTERS = [{ value: 'all', label: 'All' }, ...STATUS_OPTIONS]
+const FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'review_pending', label: 'Pending review' },
+  ...STATUS_OPTIONS,
+]
 
 export default function AdminPage() {
   const [session, setSession] = useState(undefined) // undefined = still checking
@@ -198,7 +203,10 @@ function AdminDashboard({ session }) {
     setLoading(true)
     setError('')
     try {
-      setComplaints(await listComplaints(status))
+      const rows = await listComplaints(status === 'review_pending' ? 'all' : status)
+      setComplaints(status === 'review_pending'
+        ? rows.filter((item) => item.review_state === 'pending')
+        : rows)
     } catch (loadError) {
       setError(loadError.message)
     } finally {
@@ -214,7 +222,10 @@ function AdminDashboard({ session }) {
     setSelected(updated)
     setComplaints((current) => {
       const next = current.map((item) => (item.tracking_id === updated.tracking_id ? updated : item))
-      if (filter !== 'all' && updated.status !== filter) {
+      if (filter === 'review_pending' && updated.review_state !== 'pending') {
+        return next.filter((item) => item.tracking_id !== updated.tracking_id)
+      }
+      if (filter !== 'all' && filter !== 'review_pending' && updated.status !== filter) {
         return next.filter((item) => item.tracking_id !== updated.tracking_id)
       }
       return next
@@ -309,6 +320,12 @@ function AdminDashboard({ session }) {
                 {item.duplicate_warning && (
                   <span className="flag">Nearby report when submitted</span>
                 )}
+                {item.review_state === 'pending' && (
+                  <span className="flag">Pending photo review</span>
+                )}
+                {item.duplicate_image_warning && (
+                  <span className="flag">Possible duplicate image</span>
+                )}
                 <span className="muted small">
                   {formatDateTime(item.created_at)} · {formatCoords(item.latitude, item.longitude)}
                 </span>
@@ -340,7 +357,27 @@ function AdminDetail({ complaint, onBack, onUpdated }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
+  const [reviewBusy, setReviewBusy] = useState(false)
+  const [reviewNote, setReviewNote] = useState(complaint.review_note || '')
   const photoUrl = publicPhotoUrl(complaint.photo_path, complaint.photo_bucket)
+
+  async function handleReview(reviewState) {
+    setError('')
+    setReviewBusy(true)
+    try {
+      const updated = await setComplaintReview(
+        complaint.tracking_id,
+        reviewState,
+        complaint.review_reasons || [],
+        reviewNote.trim() || null,
+      )
+      onUpdated(updated)
+    } catch (reviewError) {
+      setError(reviewError.message)
+    } finally {
+      setReviewBusy(false)
+    }
+  }
 
   // Other unresolved complaints within the same radius the citizen was warned about.
   useEffect(() => {
@@ -413,6 +450,47 @@ function AdminDetail({ complaint, onBack, onUpdated }) {
         </a>
         <p className="hint">Tap the photo to open it full size.</p>
 
+        {complaint.review_state && complaint.review_state !== 'not_required' && (
+          <div className="alert">
+            Review state: {complaint.review_state}
+            {Array.isArray(complaint.review_reasons) && complaint.review_reasons.length > 0
+              ? ` — ${complaint.review_reasons.join(', ')}`
+              : ''}
+            {complaint.photo_source ? ` — Source: ${complaint.photo_source}` : ''}
+          </div>
+        )}
+        {complaint.review_state === 'pending' && (
+          <div className="field">
+            <label htmlFor="review-note">Admin review note</label>
+            <textarea
+              id="review-note"
+              className="input"
+              rows={3}
+              maxLength={500}
+              value={reviewNote}
+              onChange={(event) => setReviewNote(event.target.value)}
+            />
+            <div className="button-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={reviewBusy}
+              onClick={() => handleReview('approved')}
+            >
+              Approve review
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={reviewBusy}
+              onClick={() => handleReview('rejected')}
+            >
+              Reject review
+            </button>
+            </div>
+          </div>
+        )}
+
         <dl className="details">
           <div>
             <dt>Location</dt>
@@ -452,6 +530,36 @@ function AdminDetail({ complaint, onBack, onUpdated }) {
               </span>
             </dd>
           </div>
+          <div>
+            <dt>AI explanation</dt>
+            <dd>{complaint.ai_reason || 'Not recorded'}</dd>
+          </div>
+          <div>
+            <dt>Suspicious signals</dt>
+            <dd>
+              {Array.isArray(complaint.ai_suspicious_signals) && complaint.ai_suspicious_signals.length
+                ? complaint.ai_suspicious_signals.join(', ').replace(/_/g, ' ')
+                : 'None recorded'}
+            </dd>
+          </div>
+          <div>
+            <dt>Photo source</dt>
+            <dd>{complaint.photo_source || 'Not recorded'} (source metadata is not authenticity proof)</dd>
+          </div>
+          {complaint.duplicate_image_warning && (
+            <div>
+              <dt>Duplicate-image warning</dt>
+              <dd>
+                Perceptual match may resemble {complaint.duplicate_match_tracking_id || 'a previous submission'}
+              </dd>
+            </div>
+          )}
+          {complaint.review_note && (
+            <div>
+              <dt>Admin review note</dt>
+              <dd>{complaint.review_note}</dd>
+            </div>
+          )}
           <div>
             <dt>Duplicate check</dt>
             <dd>

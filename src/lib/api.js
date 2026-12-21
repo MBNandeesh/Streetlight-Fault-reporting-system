@@ -170,6 +170,9 @@ const FUNCTION_ERROR_MESSAGES = {
   verification_expired:
     'The photo check expired before the report was saved. Please submit again — the photo will be checked once more.',
   photo_mismatch: 'The photo changed after it was checked. Please submit the report again.',
+  duplicate_photo: 'This image appears to duplicate a previous submission.',
+  capture_session_invalid: 'The capture session is invalid, expired or already used. Please start again.',
+  capture_session_required: 'Start a valid capture session before verification.',
   conflict: 'This report is already being saved. Open the tracking page in a moment to check it.',
   throttle_unavailable:
     'Photo checking is temporarily unavailable, so nothing was saved. Please try again in a moment.',
@@ -244,6 +247,7 @@ export async function submitComplaint({
   latitude,
   longitude,
   duplicateWarning = false,
+  photoSource = 'gallery',
   onStage,
 }) {
   const report = onStage || (() => {})
@@ -260,17 +264,35 @@ export async function submitComplaint({
 
   report('preparing')
   const photoBlob = await preparePhoto(photo)
+  if (photoSource !== 'camera' && photoSource !== 'gallery') {
+    throw new Error('The photo source is invalid.')
+  }
+
+  const sessionForm = new FormData()
+  sessionForm.append('source', photoSource)
+  const session = await callSubmissionFunction('capture-session', sessionForm)
+  if (!session.capture_session_id) {
+    throw submissionError('A capture session could not be started. Please try again.', 'capture_session_invalid')
+  }
 
   // 1. AI screening. Nothing is stored and no ID is issued unless this passes.
   report('verifying')
   const verifyForm = new FormData()
   verifyForm.append('photo', photoBlob, 'streetlight.jpg')
+  verifyForm.append('capture_session_id', session.capture_session_id)
+  verifyForm.append('photo_source', photoSource)
   const verdict = await callSubmissionFunction('verify', verifyForm)
 
   if (verdict.decision === 'reject') {
     throw submissionError(rejectionMessage(verdict.category), 'photo_rejected', verdict.category)
   }
-  if (verdict.decision !== 'accept' || !verdict.tracking_id) {
+  if (verdict.decision === 'manual_review') {
+    // Continue through the secure upload/create flow, but the server marks
+    // the complaint pending review and the UI must not call it AI-verified.
+  } else if (verdict.decision !== 'accept' || !verdict.tracking_id) {
+    throw submissionError(PHOTO_RETAKE_MESSAGE, 'photo_unclear', verdict.category || 'unclear')
+  }
+  if (!verdict.tracking_id) {
     throw submissionError(PHOTO_RETAKE_MESSAGE, 'photo_unclear', verdict.category || 'unclear')
   }
 
@@ -291,9 +313,10 @@ export async function submitComplaint({
   createForm.append('latitude', String(latitude))
   createForm.append('longitude', String(longitude))
   createForm.append('duplicate_warning', duplicateWarning === true ? 'true' : 'false')
+  createForm.append('photo_source', photoSource)
   await callSubmissionFunction('create', createForm)
 
-  return trackingId
+  return { trackingId, reviewState: verdict.decision === 'manual_review' ? 'pending' : 'not_required' }
 }
 
 /** Public lookup by tracking id. Returns null when nothing matches. */
@@ -378,5 +401,22 @@ export async function updateComplaint(trackingId, { status, adminNote, duplicate
   if (error) {
     throw new Error(`Could not update the complaint: ${error.message}`)
   }
+  return data
+}
+
+export async function setComplaintReview(trackingId, reviewState, reviewReasons = [], reviewNote = null) {
+  const { error } = await supabase.rpc('set_complaint_review', {
+    p_tracking_id: trackingId,
+    p_review_state: reviewState,
+    p_review_reasons: reviewReasons,
+    p_review_note: reviewNote,
+  })
+  if (error) throw new Error('Could not record the review decision.')
+  const { data, error: reloadError } = await supabase
+    .from('complaints')
+    .select('*')
+    .eq('tracking_id', trackingId)
+    .single()
+  if (reloadError) throw new Error('The review was recorded but could not be reloaded.')
   return data
 }

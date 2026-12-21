@@ -52,6 +52,12 @@ import {
   parseVerdict,
   resolveAcceptThreshold,
 } from './lib/verdict.ts'
+import {
+  classifyPerceptualDistance,
+  decodeAndFingerprint,
+  hammingDistance,
+  PHASH_ALGORITHM,
+} from './lib/perceptual.ts'
 
 /**
  * Verified-photo bucket. Public READ so the UI can render photos, but it has no
@@ -228,7 +234,7 @@ function toBase64(bytes: Uint8Array): string {
  * ---------------------------------------------------------- */
 
 const APPROVAL_COLUMNS =
-  'tracking_id, photo_sha256, uploaded, expires_at, category, confidence, reason'
+  'tracking_id, photo_sha256, uploaded, expires_at, category, confidence, reason, ai_decision, suspicious_signals, requires_manual_review, perceptual_hash, perceptual_algorithm, capture_session_id, duplicate_image_warning, duplicate_match_tracking_id'
 
 async function loadApproval(db: SupabaseClient, trackingId: string): Promise<ApprovalView | null> {
   const { data, error } = await db
@@ -252,6 +258,95 @@ function createTrackingId(): string {
   return `SL-${body}`
 }
 
+function createSessionId(): string {
+  const bytes = new Uint8Array(18)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function handleCaptureSession(req: Request, db: SupabaseClient): Promise<Reply> {
+  const form = await req.formData()
+  const source = String(form.get('source') ?? '')
+  if (source !== 'camera' && source !== 'gallery') {
+    return fail(400, 'invalid_photo_source', 'Choose camera or gallery as the photo source.')
+  }
+  const sessionId = createSessionId()
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
+  const { error } = await db.from('photo_capture_sessions').insert({
+    session_id: sessionId,
+    source,
+    expires_at: expiresAt,
+  })
+  if (error) {
+    logServerError('capture session insert', error.message)
+    return fail(500, 'server_error', 'A capture session could not be started.')
+  }
+  return reply(200, { capture_session_id: sessionId, expires_at: expiresAt, source })
+}
+
+async function consumeCaptureSession(
+  db: SupabaseClient,
+  sessionId: string,
+  source: string,
+  photoHash: string,
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('photo_capture_sessions')
+    .select('session_id, source, used, expires_at')
+    .eq('session_id', sessionId)
+    .maybeSingle()
+  if (error || !data) return false
+  const session = data as { source: string; used: boolean; expires_at: string }
+  if (session.source !== source || session.used || new Date(session.expires_at).getTime() < Date.now()) {
+    return false
+  }
+  const { data: consumed, error: consumeError } = await db
+    .from('photo_capture_sessions')
+    .update({ used: true, photo_sha256: photoHash })
+    .eq('session_id', sessionId)
+    .eq('used', false)
+    .gt('expires_at', new Date().toISOString())
+    .select('session_id')
+    .maybeSingle()
+  return !consumeError && Boolean(consumed)
+}
+
+async function releaseCaptureSession(db: SupabaseClient, sessionId: string): Promise<void> {
+  await db
+    .from('photo_capture_sessions')
+    .update({ used: false, photo_sha256: null })
+    .eq('session_id', sessionId)
+    .eq('used', true)
+}
+
+async function captureSessionMatches(
+  db: SupabaseClient,
+  approval: ApprovalView,
+  photoHash: string,
+  expectedSource?: 'camera' | 'gallery',
+): Promise<boolean> {
+  if (!approval.capture_session_id) return false
+  const { data, error } = await db
+    .from('photo_capture_sessions')
+    .select('used, photo_sha256, expires_at, source')
+    .eq('session_id', approval.capture_session_id)
+    .maybeSingle()
+  if (error || !data) return false
+  const session = data as {
+    used: boolean
+    photo_sha256: string | null
+    expires_at: string
+    source: 'camera' | 'gallery'
+  }
+  return (
+    session.used
+    && session.photo_sha256 === photoHash
+    && session.photo_sha256 === approval.photo_sha256
+    && (!expectedSource || session.source === expectedSource)
+    && new Date(session.expires_at).getTime() >= Date.now()
+  )
+}
+
 /* ------------------------------------------------------------
  * Steps
  * ---------------------------------------------------------- */
@@ -260,6 +355,15 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
   const form = await req.formData()
   const photo = await readPhoto(form)
   if (!photo.ok) return fail(photo.status, photo.error, photo.message)
+  const captureSessionId = String(form.get('capture_session_id') ?? '').trim()
+  const source = String(form.get('photo_source') ?? '')
+  if (!captureSessionId || (source !== 'camera' && source !== 'gallery')) {
+    return fail(400, 'capture_session_required', 'Start a valid capture session before verification.')
+  }
+  const photoHashForSession = await sha256Hex(photo.bytes)
+  if (!await consumeCaptureSession(db, captureSessionId, source, photoHashForSession)) {
+    return fail(409, 'capture_session_invalid', 'The capture session is invalid, expired or already used.')
+  }
 
   const trustedHeader = Deno.env.get('TRUSTED_IP_HEADER')?.trim() || DEFAULT_TRUSTED_HEADER
   const clientIp = resolveClientIp((name) => req.headers.get(name), trustedHeader)
@@ -279,6 +383,7 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
   )
 
   if (outcome === 'unavailable') {
+    await releaseCaptureSession(db, captureSessionId)
     // Fail closed: without the limiter we cannot bound paid AI calls.
     return fail(
       503,
@@ -287,6 +392,7 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
     )
   }
   if (outcome === 'limited') {
+    await releaseCaptureSession(db, captureSessionId)
     return fail(
       429,
       'rate_limited',
@@ -299,6 +405,7 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
 
   const apiKey = Deno.env.get('GEMINI_API_KEY')
   if (!apiKey) {
+    await releaseCaptureSession(db, captureSessionId)
     logServerError('config', 'GEMINI_API_KEY is not set')
     return fail(503, 'ai_unavailable', 'Photo checking is temporarily unavailable. Nothing was saved.')
   }
@@ -311,6 +418,7 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
   })
 
   if (!screening.verdict) {
+    await releaseCaptureSession(db, captureSessionId)
     logServerError(
       'gemini unavailable',
       `last status ${screening.lastStatus}; tried ${screening.modelsTried.join(',') || 'none'}`,
@@ -325,9 +433,9 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
   // Server-side acceptance rule. The model's own flag is one input, not the
   // decision: an indoor light is rejected however confident the model is.
   const threshold = resolveAcceptThreshold(Deno.env.get('VERIFY_ACCEPT_CONFIDENCE'))
-  const decision = decideVerdict(screening.verdict, threshold)
+  let decision = decideVerdict(screening.verdict, threshold)
 
-  if (decision !== 'accept') {
+  if (decision === 'reject' || decision === 'retake') {
     // Diagnostics for the operator, never the photo or raw model text.
     console.info(
       `[verify-and-submit] photo ${decision} category=${screening.verdict.category} confidence=${screening.verdict.confidence} threshold=${threshold}`,
@@ -340,8 +448,65 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
     })
   }
 
+  const photoHash = photoHashForSession
+  const perceptualHash = await decodeAndFingerprint(photo.bytes)
+
+  if (perceptualHash === null) {
+    decision = 'manual_review'
+  }
+
+  if (perceptualHash) {
+    const { data: exact } = await db
+      .from('photo_fingerprints')
+      .select('tracking_id')
+      .eq('photo_sha256', photoHash)
+      .limit(1)
+    if (exact && exact.length > 0) {
+      return fail(409, 'duplicate_photo', 'This image appears to duplicate a previous submission.')
+    }
+
+    const { data: candidates } = await db
+      .from('photo_fingerprints')
+      .select('tracking_id, perceptual_hash')
+      .eq('perceptual_algorithm', PHASH_ALGORITHM)
+      .not('perceptual_hash', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(5000)
+
+    let duplicateWarning = false
+    let duplicateMatchTrackingId: string | null = null
+    for (const candidate of candidates ?? []) {
+      const other = candidate as { tracking_id?: string; perceptual_hash?: string | null }
+      if (!other.perceptual_hash) continue
+      try {
+        const distance = hammingDistance(perceptualHash, other.perceptual_hash)
+        const match = classifyPerceptualDistance(distance)
+        if (match === 'strong' || match === 'uncertain') {
+          duplicateWarning = true
+          duplicateMatchTrackingId = other.tracking_id ?? null
+          decision = 'manual_review'
+        }
+      } catch {
+        // Unreadable stored fingerprints are ignored; they are never trusted.
+      }
+    }
+    ;(screening.verdict as typeof screening.verdict & {
+      duplicate_image_warning?: boolean
+      duplicate_match_tracking_id?: string | null
+    }).duplicate_image_warning = duplicateWarning
+    ;(screening.verdict as typeof screening.verdict & {
+      duplicate_image_warning?: boolean
+      duplicate_match_tracking_id?: string | null
+    }).duplicate_match_tracking_id = duplicateMatchTrackingId
+  }
+
+  const galleryManualReview =
+    (Deno.env.get('GALLERY_MANUAL_REVIEW')?.trim().toLowerCase() ?? 'true') !== 'false'
+  if (source === 'gallery' && galleryManualReview && decision === 'accept') {
+    decision = 'manual_review'
+  }
+
   const trackingId = createTrackingId()
-  const photoHash = await sha256Hex(photo.bytes)
 
   const { error } = await db.from('photo_approvals').insert({
     tracking_id: trackingId,
@@ -349,15 +514,26 @@ async function handleVerify(req: Request, db: SupabaseClient): Promise<Reply> {
     category: screening.verdict.category,
     confidence: screening.verdict.confidence,
     reason: screening.verdict.reason,
+    ai_decision: decision === 'manual_review' ? 'MANUAL_REVIEW' : 'ACCEPT',
+    suspicious_signals: screening.verdict.suspicious_signals ?? [],
+    requires_manual_review: decision === 'manual_review',
+    perceptual_hash: perceptualHash,
+    perceptual_algorithm: perceptualHash ? PHASH_ALGORITHM : null,
+    capture_session_id: captureSessionId,
+    duplicate_image_warning:
+      (screening.verdict as typeof screening.verdict & { duplicate_image_warning?: boolean }).duplicate_image_warning ?? false,
+    duplicate_match_tracking_id:
+      (screening.verdict as typeof screening.verdict & { duplicate_match_tracking_id?: string | null }).duplicate_match_tracking_id ?? null,
   })
 
   if (error) {
+    await releaseCaptureSession(db, captureSessionId)
     logServerError('approval insert', error.message)
     return fail(500, 'server_error', 'The photo passed the check but could not be registered. Nothing was saved.')
   }
 
   return reply(200, {
-    decision: 'accept',
+    decision: decision === 'manual_review' ? 'manual_review' : 'accept',
     tracking_id: trackingId,
     category: screening.verdict.category,
     confidence: screening.verdict.confidence,
@@ -375,6 +551,10 @@ async function handleUpload(req: Request, db: SupabaseClient): Promise<Reply> {
   if (!photo.ok) return fail(photo.status, photo.error, photo.message)
 
   const photoHash = await sha256Hex(photo.bytes)
+  const approval = await loadApproval(db, trackingId)
+  if (!approval || !await captureSessionMatches(db, approval, photoHash)) {
+    return fail(409, 'capture_session_invalid', 'The capture session is invalid or expired.')
+  }
 
   const outcome = await performUpload(
     {
@@ -445,13 +625,44 @@ async function handleCreate(req: Request, db: SupabaseClient): Promise<Reply> {
   }
 
   const duplicateWarning = String(form.get('duplicate_warning') ?? 'false') === 'true'
+  const photoSource = String(form.get('photo_source') ?? 'gallery') === 'camera'
+    ? 'camera'
+    : 'gallery'
+  const serverSubmittedAt = new Date().toISOString()
+  const approvalForCreate = await loadApproval(db, trackingId)
+  if (
+    !approvalForCreate
+    || !await captureSessionMatches(
+      db,
+      approvalForCreate,
+      approvalForCreate.photo_sha256,
+      photoSource,
+    )
+  ) {
+    return fail(409, 'capture_session_invalid', 'The capture session is invalid or expired.')
+  }
 
   const outcome = await createComplaint(
     {
       loadApproval: (id) => loadApproval(db, id),
       insertComplaint: async (row) => {
         const { error } = await db.from('complaints').insert(row)
-        return { error: error ? { code: error.code, message: error.message } : null }
+        if (error) return { error: { code: error.code, message: error.message } }
+
+        const approval = await loadApproval(db, row.tracking_id)
+        if (approval?.perceptual_hash && approval.perceptual_algorithm) {
+          const { error: fingerprintError } = await db.from('photo_fingerprints').insert({
+            tracking_id: row.tracking_id,
+            photo_sha256: approval.photo_sha256,
+            perceptual_hash: approval.perceptual_hash,
+            perceptual_algorithm: approval.perceptual_algorithm,
+          })
+          if (fingerprintError) {
+            await db.from('complaints').delete().eq('tracking_id', row.tracking_id)
+            return { error: { code: fingerprintError.code, message: fingerprintError.message } }
+          }
+        }
+        return { error: null }
       },
       findComplaint: async (id) => {
         const { data, error } = await db
@@ -493,6 +704,8 @@ async function handleCreate(req: Request, db: SupabaseClient): Promise<Reply> {
       latitude,
       longitude,
       duplicateWarning,
+      photoSource,
+      serverSubmittedAt,
     },
   )
 
@@ -550,6 +763,7 @@ Deno.serve(async (req: Request) => {
 
   try {
     if (step === 'verify') return send(await handleVerify(req, db))
+    if (step === 'capture-session') return send(await handleCaptureSession(req, db))
     if (step === 'upload') return send(await handleUpload(req, db))
     if (step === 'create') return send(await handleCreate(req, db))
     return send(fail(400, 'unknown_step', 'Unknown submission step.'))

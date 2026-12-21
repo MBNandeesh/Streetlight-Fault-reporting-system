@@ -23,6 +23,14 @@ export type ApprovalView = {
   category: string
   confidence: number
   reason: string
+  ai_decision?: string
+  suspicious_signals?: string[]
+  requires_manual_review?: boolean
+  perceptual_hash?: string | null
+  perceptual_algorithm?: string | null
+  capture_session_id?: string | null
+  duplicate_image_warning?: boolean
+  duplicate_match_tracking_id?: string | null
 }
 
 export type UploadPlan = 'upload' | 'already' | 'mismatch' | 'expired' | 'missing'

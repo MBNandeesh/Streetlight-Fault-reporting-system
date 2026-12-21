@@ -96,6 +96,17 @@ export default function TrackPage({ initialId = '' }) {
 
       {report && (
         <section className="card report-card">
+          {report.review_state === 'pending' && (
+            <p className="alert" role="status">
+              Your photo is pending authorized manual review. This complaint is not represented as fully AI-verified.
+            </p>
+          )}
+          {report.review_state === 'approved' && (
+            <p className="hint">Manual photo review was approved.</p>
+          )}
+          {report.review_state === 'rejected' && (
+            <p className="alert" role="status">Manual photo review was rejected.</p>
+          )}
           <div className="report-header">
             <h2>Complaint status</h2>
             <StatusBadge status={report.status} />

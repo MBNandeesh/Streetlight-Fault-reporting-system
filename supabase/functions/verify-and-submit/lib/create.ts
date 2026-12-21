@@ -23,6 +23,14 @@ export type ComplaintRow = {
   ai_category: string
   ai_confidence: number
   ai_reason: string
+  review_state: 'not_required' | 'pending'
+  review_reasons: string[]
+  photo_source: 'camera' | 'gallery'
+  photo_server_submitted_at: string
+  ai_suspicious_signals: string[]
+  ai_decision: string
+  duplicate_image_warning: boolean
+  duplicate_match_tracking_id: string | null
 }
 
 export type InsertResult = { error: { code?: string; message: string } | null }
@@ -46,6 +54,8 @@ export type CreateInput = {
   latitude: number
   longitude: number
   duplicateWarning: boolean
+  photoSource?: 'camera' | 'gallery'
+  serverSubmittedAt?: string
 }
 
 export type CreateOutcome =
@@ -98,6 +108,19 @@ export async function createComplaint(
     ai_category: approval.category,
     ai_confidence: approval.confidence,
     ai_reason: approval.reason,
+    review_state: approval.ai_decision === 'MANUAL_REVIEW' || approval.requires_manual_review
+      ? 'pending'
+      : 'not_required',
+    review_reasons:
+      approval.ai_decision === 'MANUAL_REVIEW' || approval.requires_manual_review
+        ? ['AI result requires manual review']
+        : [],
+    photo_source: input.photoSource ?? 'gallery',
+    photo_server_submitted_at: input.serverSubmittedAt ?? new Date(deps.now()).toISOString(),
+    ai_suspicious_signals: approval.suspicious_signals ?? [],
+    ai_decision: approval.ai_decision ?? 'ACCEPT',
+    duplicate_image_warning: approval.duplicate_image_warning ?? false,
+    duplicate_match_tracking_id: approval.duplicate_match_tracking_id ?? null,
   }
 
   const { error } = await deps.insertComplaint(row)

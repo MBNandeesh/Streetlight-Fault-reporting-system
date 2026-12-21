@@ -62,24 +62,36 @@ test('a corrupt image never reaches the classifier', () => {
 })
 
 test('the instruction states the rules that separate the categories', () => {
-  assert.match(PHOTO_PROMPT, /room ceiling light/i)
-  assert.match(PHOTO_PROMPT, /tube light/i)
-  assert.match(PHOTO_PROMPT, /desk or table lamp/i)
+  assert.match(PHOTO_PROMPT, /indoor household/i)
+  assert.match(PHOTO_PROMPT, /indoor lighting/i)
+  assert.match(PHOTO_PROMPT, /commercial or decorative/i)
   assert.match(PHOTO_PROMPT, /car headlight/i)
   assert.match(PHOTO_PROMPT, /screenshot/i)
   assert.match(PHOTO_PROMPT, /switched off in daylight/i)
-  assert.match(PHOTO_PROMPT, /too blurry, too dark/i)
+  assert.match(PHOTO_PROMPT, /too blurry, dark/i)
   assert.match(PHOTO_PROMPT, /no description, filename, title or metadata/i)
   assert.match(PHOTO_PROMPT, /do not guess/i)
   assert.match(PHOTO_PROMPT, /cannot diagnose an electrical fault/i)
 })
 
 test('the JSON contract requires every field the server validates', () => {
-  assert.deepEqual(VERDICT_SCHEMA.required, ['category', 'accepted', 'confidence', 'reason'])
+  assert.deepEqual(VERDICT_SCHEMA.required, [
+    'category',
+    'decision',
+    'accepted',
+    'confidence',
+    'reason',
+    'suspicious_signals',
+    'requires_manual_review',
+  ])
   assert.deepEqual(VERDICT_SCHEMA.properties.category.enum, [
     'outdoor_streetlight',
     'indoor_light',
     'unrelated',
+    'screenshot',
+    'screen_photo',
+    'printed_photo',
+    'blurry_insufficient',
     'unclear',
   ])
 })
@@ -90,7 +102,7 @@ test('the function fails closed on every unverified path', () => {
   // No verdict (timeout, HTTP error, invalid JSON, missing model): refuse.
   assert.match(INDEX, /if \(!screening\.verdict\)[\s\S]{0,300}ai_unavailable/)
   // A non-accept decision returns before the approval row is written.
-  const decisionGate = INDEX.indexOf("if (decision !== 'accept')")
+  const decisionGate = INDEX.indexOf("if (decision === 'reject' || decision === 'retake')")
   const approvalInsert = INDEX.indexOf("from('photo_approvals').insert")
   assert.ok(decisionGate > 0 && decisionGate < approvalInsert, 'rejection must precede any insert')
   // The threshold comes from the environment, not from the model.
