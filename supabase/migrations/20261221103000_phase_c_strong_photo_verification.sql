@@ -1,5 +1,33 @@
 begin;
 
+-- Do not expose the admin allow-list. SECURITY INVOKER can determine only
+-- whether the current authenticated user has their own allow-list row.
+revoke all on table public.admin_users from anon, authenticated;
+grant select on table public.admin_users to authenticated;
+drop policy if exists "users can read own admin membership" on public.admin_users;
+create policy "users can read own admin membership"
+  on public.admin_users for select
+  to authenticated
+  using (user_id = (select auth.uid()));
+
+create or replace function public.is_admin()
+returns boolean
+language sql
+stable
+security invoker
+set search_path = ''
+as $is_admin$
+  select exists (
+    select 1 from public.admin_users where user_id = (select auth.uid())
+  );
+$is_admin$;
+revoke all on function public.is_admin() from public, anon;
+grant execute on function public.is_admin() to authenticated;
+
+revoke all on function public.nearby_open_reports(double precision, double precision, integer) from public;
+grant execute on function public.nearby_open_reports(double precision, double precision, integer)
+  to anon, authenticated;
+
 -- Expand the server-side AI category contract while preserving existing rows.
 alter table public.photo_approvals drop constraint if exists photo_approvals_category_check;
 alter table public.photo_approvals
@@ -158,7 +186,7 @@ returns table (
 )
 language sql
 stable
-security_definer
+security definer
 set search_path = ''
 as $$
   select c.tracking_id, c.description, c.photo_path, c.photo_bucket,
@@ -168,6 +196,7 @@ as $$
   where c.tracking_id = upper(trim(p_tracking_id))
   limit 1;
 $$;
+revoke all on function public.track_complaint(text) from public;
 grant execute on function public.track_complaint(text) to anon, authenticated;
 
 drop function if exists public.set_complaint_review(text, text, text[]);
@@ -180,7 +209,7 @@ create or replace function public.set_complaint_review(
 )
 returns void
 language plpgsql
-security definer
+security invoker
 set search_path = ''
 as $$
 begin

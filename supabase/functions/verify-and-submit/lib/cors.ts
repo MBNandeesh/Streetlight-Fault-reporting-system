@@ -6,6 +6,7 @@
 
 export const DEFAULT_ALLOWED_ORIGINS = [
   'https://streetlight-fault-reporting-system.vercel.app',
+  'https://streetlight-fault-reporting-system-git-fix-c938d6-team-vision-1.vercel.app',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
 ]

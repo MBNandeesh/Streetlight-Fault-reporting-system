@@ -22,19 +22,19 @@ export type ScreenOutcome = {
   modelsTried: string[]
 }
 
-export const DEFAULT_SCREEN_BUDGET_MS = 30000
+export const DEFAULT_SCREEN_BUDGET_MS = 45000
 export const MAX_MODELS = 2
-export const ATTEMPT_TIMEOUT_MS = 12000
+export const ATTEMPT_TIMEOUT_MS = 20000
 /** Below this there is no point starting another model. */
 export const MIN_ATTEMPT_MS = 1500
 
 /**
  * Models verified against Google's model list (ai.google.dev/gemini-api/docs/models,
- * checked 2026-11-30). Every entry accepts image input and supports structured
+ * checked 2026-12-21). Every entry accepts image input and supports structured
  * JSON output. Do not add an ID here without confirming both on that page: a
  * text-only or retired ID would silently force every submission to fail.
  */
-export const DEFAULT_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']
+export const DEFAULT_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash']
 
 export async function screenWithinBudget(options: {
   models: string[]
