@@ -16,7 +16,7 @@
 //   GEMINI_API_KEY            required; never exposed to the browser
 //   ALLOWED_ORIGIN            optional comma-separated CORS allowlist
 //   GEMINI_MODEL              optional primary model
-//   GEMINI_BUDGET_MS          optional total screening budget (default 30 s)
+//   GEMINI_BUDGET_MS          optional total screening budget (default 45 s)
 //   VERIFY_ACCEPT_CONFIDENCE  optional acceptance threshold (default 0.7)
 //   VERIFY_LIMIT_PER_IP       optional per-IP checks per 10 min (default 8)
 //   VERIFY_GLOBAL_LIMIT       optional project-wide checks per hour (default 120)
@@ -180,7 +180,11 @@ function makeAttempt(bytes: Uint8Array, mime: ImageType, apiKey: string) {
               },
             ],
             generationConfig: {
-              temperature: 0,
+              // Use the lowest supported reasoning level for fast visual classification.
+              // Flash-Lite supports minimal; Flash 3.8 supports low.
+              thinkingConfig: {
+                thinkingLevel: model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
+              },
               // Room for a thinking model's reasoning plus the JSON answer;
               // too small a cap truncates the verdict and fails every photo.
               maxOutputTokens: 1024,
