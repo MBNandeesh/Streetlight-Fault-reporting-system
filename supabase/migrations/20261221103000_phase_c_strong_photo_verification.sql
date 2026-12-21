@@ -158,7 +158,7 @@ returns table (
 )
 language sql
 stable
-security_definer
+security definer
 set search_path = ''
 as $$
   select c.tracking_id, c.description, c.photo_path, c.photo_bucket,
